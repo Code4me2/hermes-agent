@@ -747,7 +747,7 @@ class DiscordAdapter(BasePlatformAdapter):
                     if allow_bots == "none":
                         return
                     elif allow_bots == "mentions":
-                        if not self._client.user or self._client.user not in message.mentions:
+                        if not adapter_self._message_mentions_this_bot(message):
                             return
                     # "all" falls through; bot is permitted — skip the
                     # human-user allowlist below (bots aren't in it).
@@ -775,14 +775,13 @@ class DiscordAdapter(BasePlatformAdapter):
                 # This replaces the older DISCORD_IGNORE_NO_MENTION logic
                 # with bot-aware filtering that works correctly when multiple
                 # agents share a channel.
-                if not isinstance(message.channel, discord.DMChannel) and message.mentions:
-                    _self_mentioned = (
-                        self._client.user is not None
-                        and self._client.user in message.mentions
-                    )
+                mentioned_users = getattr(message, "mentions", [])
+                mentioned_roles = getattr(message, "role_mentions", [])
+                if not isinstance(message.channel, discord.DMChannel) and (mentioned_users or mentioned_roles):
+                    _self_mentioned = adapter_self._message_mentions_this_bot(message)
                     _other_bots_mentioned = any(
                         m.bot and m != self._client.user
-                        for m in message.mentions
+                        for m in mentioned_users
                     )
                     # If other bots are mentioned but we're not → not for us
                     if _other_bots_mentioned and not _self_mentioned:
@@ -3577,6 +3576,54 @@ class DiscordAdapter(BasePlatformAdapter):
             return {part.strip() for part in s.split(",") if part.strip()}
         return set()
 
+    def _bot_role_ids_for_message(self, message: DiscordMessage) -> set[str]:
+        """Return role IDs assigned to this bot in the message guild.
+
+        Discord exposes explicit user mentions in ``message.mentions`` and
+        role pings in ``message.role_mentions``.  A role mention should count
+        as a bot mention only when the bot's guild member has that role.
+        """
+        guild = getattr(message, "guild", None) or getattr(getattr(message, "channel", None), "guild", None)
+        if guild is None or self._client is None or self._client.user is None:
+            return set()
+
+        member = getattr(guild, "me", None)
+        if member is None:
+            get_member = getattr(guild, "get_member", None)
+            if callable(get_member):
+                try:
+                    member = get_member(int(self._client.user.id))
+                except Exception:
+                    member = None
+        roles = getattr(member, "roles", None) or []
+        return {str(getattr(role, "id", role)) for role in roles if getattr(role, "id", role) is not None}
+
+    def _message_mentions_this_bot(self, message: DiscordMessage) -> bool:
+        """Return True when a message mentions this bot directly or by role."""
+        if not self._client or self._client.user is None:
+            return False
+        if self._client.user in getattr(message, "mentions", []):
+            return True
+
+        bot_role_ids = self._bot_role_ids_for_message(message)
+        if not bot_role_ids:
+            return False
+        return any(
+            str(getattr(role, "id", role)) in bot_role_ids
+            for role in getattr(message, "role_mentions", [])
+        )
+
+    def _strip_bot_mentions_from_content(self, content: str, message: DiscordMessage) -> str:
+        """Strip direct bot mentions and matching bot-role mentions from content."""
+        if self._client and self._client.user is not None:
+            content = content.replace(f"<@{self._client.user.id}>", "").strip()
+            content = content.replace(f"<@!{self._client.user.id}>", "").strip()
+
+        bot_role_ids = self._bot_role_ids_for_message(message)
+        for role_id in bot_role_ids:
+            content = content.replace(f"<@&{role_id}>", "").strip()
+        return content
+
     def _thread_parent_channel(self, channel: Any) -> Any:
         """Return the parent text channel when invoked from a thread."""
         return getattr(channel, "parent", None) or channel
@@ -4167,10 +4214,9 @@ class DiscordAdapter(BasePlatformAdapter):
         raw_content = message.content.strip()
         normalized_content = raw_content
         mention_prefix = False
-        if self._client.user and self._client.user in message.mentions:
+        if self._message_mentions_this_bot(message):
             mention_prefix = True
-            normalized_content = normalized_content.replace(f"<@{self._client.user.id}>", "").strip()
-            normalized_content = normalized_content.replace(f"<@!{self._client.user.id}>", "").strip()
+            normalized_content = self._strip_bot_mentions_from_content(normalized_content, message)
             message.content = normalized_content
         if not isinstance(message.channel, discord.DMChannel):
             channel_ids = {str(message.channel.id)}
@@ -4213,7 +4259,7 @@ class DiscordAdapter(BasePlatformAdapter):
             in_bot_thread = is_thread and thread_id in self._threads
 
             if require_mention and not is_free_channel and not in_bot_thread:
-                if self._client.user not in message.mentions and not mention_prefix:
+                if not self._message_mentions_this_bot(message) and not mention_prefix:
                     return
         # Auto-thread: when enabled, automatically create a thread for every
         # @mention in a text channel so each conversation is isolated (like Slack).
